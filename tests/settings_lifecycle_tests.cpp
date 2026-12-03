@@ -106,6 +106,43 @@ int main() {
     check(relocated.state(prior).kind == integration::ReplacementKind::Owned &&
               relocated.set(false, prior) == 0,
           "previous exact owned location can be reverted after relocation");
+    const auto runPath = key + L"\\TestRun";
+    const auto approvalPath = key + L"\\TestApproval";
+    HKEY run = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, runPath.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &run,
+                        nullptr) == ERROR_SUCCESS) {
+        telemetry::Startup startup;
+        startup.name = L"Test item";
+        startup.command = L"a fixture that is never launched";
+        startup.valueType = REG_SZ;
+        startup.state = telemetry::StartupState::Enabled;
+        auto setRun = [&](const std::wstring& value) {
+            return RegSetValueExW(run, startup.name.c_str(), 0, REG_SZ,
+                                  reinterpret_cast<const BYTE*>(value.c_str()),
+                                  static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+        };
+        const auto read = [&] {
+            return telemetry::startupApproval(HKEY_CURRENT_USER, approvalPath.c_str(), startup.name);
+        };
+        const auto change = [&](bool enabled) {
+            return telemetry::changeStartupApproval(HKEY_CURRENT_USER, runPath.c_str(), approvalPath.c_str(),
+                                                    startup, enabled);
+        };
+        check(setRun(startup.command) && read() == telemetry::StartupState::Enabled && change(false) == 0 &&
+                  read() == telemetry::StartupState::Disabled &&
+                  regString(run, startup.name.c_str()) == startup.command,
+              "disabling a startup fixture preserves its original Run command");
+        startup.state = telemetry::StartupState::Disabled;
+        check(change(true) == 0 && read() == telemetry::StartupState::Enabled,
+              "enabling updates the matching startup approval");
+        startup.state = telemetry::StartupState::Enabled;
+        check(setRun(L"replacement entry") && change(false) == ERROR_RETRY &&
+                  read() == telemetry::StartupState::Enabled,
+              "a stale menu cannot change approval for a replaced Run command");
+        RegCloseKey(run);
+    } else {
+        check(false, "isolated startup fixture could not be created");
+    }
     RegCloseKey(opened);
     RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
     check(integration::instanceClass() == integration::instanceClass() &&
@@ -151,6 +188,12 @@ int main() {
               "tray toggle immediately saves settings without a Save command");
         check(!saved.count("Window.Left") && !saved.count("Window.Width"),
               "general settings file does not capture window geometry");
+        check(!app.skipEndTaskConfirmation, "End task confirmation is on for existing settings files");
+        app.activate(645);
+        App reload;
+        reload.loadPreferences(settings::load(settings::filePath()));
+        check(app.skipEndTaskConfirmation && reload.skipEndTaskConfirmation,
+              "End task confirmation opt-out saves immediately and survives a restart");
         // Upgrade: preserve main-INI-only geometry through unrelated settings
         // changes when an unchanged close has no reason to create a sidecar.
         for (auto& [key, value] : settings::placementValues(app.currentPlacement(), ""))

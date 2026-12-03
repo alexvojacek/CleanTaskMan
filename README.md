@@ -33,9 +33,11 @@ Settings and window placement are stored in two small INI files beside the execu
 
 - Process overview and details, name and PID search, End task and Efficiency mode.
 - Live CPU, memory, storage, network and GPU graphs. GPU views include engine usage, dedicated and shared memory, and temperature when the driver reports it.
-- Services, startup and user session lists, along with settings for update speed and minimizing to the tray.
+- Run new task opens the standard Windows Run dialog.
+- Start and stop supported services from the Services list. Enable or disable supported Run entries from Startup apps.
+- User session lists and settings for update speed, skipping End task confirmation, and minimizing to the tray.
 
-Run new task, Services Start and Stop, and startup item controls are still in development. Hardware readings depend on the Windows APIs and driver support available on your machine.
+Administrator access may be needed to change an all-users startup entry or control a service. Windows determines which services can start or stop. Hardware readings depend on the Windows APIs and driver support available on your machine.
 
 ## Build from source
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1
+
+- Restores the saved Performance view on the first draw while Windows discovers the devices.
+- Adds an opt-in setting to skip the End task confirmation.
+- Opens the Windows Run dialog from the right-aligned Run new task button.
+- Moves About and credits to Settings and removes the top-right overflow menu.
+- Enables or disables supported startup entries and starts or stops eligible services from their row menus.
+
 ## 0.7.0
 
 - First GitHub release of CleanTaskMan. Download a per-user Windows installer or the portable ZIP.

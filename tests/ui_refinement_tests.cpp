@@ -143,6 +143,25 @@ int main() {
             printf("CREATE_ERROR %lu\n", GetLastError());
             return 1;
         }
+        for (const auto& saved :
+             {std::pair{"disk:2", telemetry::Kind::Disk}, std::pair{"net:12345", telemetry::Kind::Network},
+              std::pair{"gpu-pci:2:0:0", telemetry::Kind::Gpu}}) {
+            app.loadPreferences({{"Startup.DefaultTab", "1"}, {"Performance.SelectedDevice", saved.first}});
+            app.draw();
+            const auto list = app.performanceDevices();
+            check(!app.devices->ready && app.device >= 2 &&
+                      list[app.device].key == settings::wide(saved.first) &&
+                      list[app.device].kind == saved.second,
+                  "first draw opens the saved Performance device before inventory arrives");
+        }
+        auto run =
+            std::find_if(app.hits.begin(), app.hits.end(), [](const Hit& hit) { return hit.id == 300; });
+        check(
+            run != app.hits.end() && run->box.x + run->box.w == app.width - 16 &&
+                std::none_of(app.hits.begin(), app.hits.end(), [](const Hit& hit) { return hit.id == 303; }),
+            "Run new task sits at the right edge without the overflow menu");
+        app.loadPreferences({});
+        app.page = 1;
         auto devices = std::make_shared<telemetry::DeviceSnapshot>();
         devices->ready = true;
         telemetry::Device disk;

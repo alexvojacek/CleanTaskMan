@@ -23,6 +23,11 @@ class SettingsHandoff {
     std::wstring nonce;
 };
 bool restoreExisting(const std::wstring& className, UINT message, unsigned attempts = 1);
+struct ServiceCommands {
+    bool start = false, stop = false;
+};
+ServiceCommands serviceCommands(const std::wstring& name);
+DWORD changeServiceState(const std::wstring& name, bool start);
 enum class ReplacementKind { Default, Owned, Other, Unavailable };
 struct ReplacementState {
     ReplacementKind kind = ReplacementKind::Unavailable;

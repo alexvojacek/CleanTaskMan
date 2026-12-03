@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CleanTaskMan VERSION 0.7.0 LANGUAGES CXX RC)
+project(CleanTaskMan VERSION 0.7.1 LANGUAGES CXX RC)
 add_executable(CleanTaskMan WIN32 src/main.cpp src/telemetry.cpp src/settings.cpp src/process_actions.cpp src/activity.cpp src/process_disk.cpp src/cpu_parking.cpp src/integration.cpp resources/app.rc)
 target_compile_features(CleanTaskMan PRIVATE cxx_std_20)
 target_compile_definitions(CleanTaskMan PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)

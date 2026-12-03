@@ -1,4 +1,4 @@
-Clean Task Manager 0.7.0
+Clean Task Manager 0.7.1
 Windows 11 x64. Run CleanTaskMan.exe from the portable ZIP or use the optional
 per-user installer. No added driver, .NET runtime, or background service is
 required. Upgrades and uninstall preserve the app's configuration files.
@@ -88,7 +88,8 @@ its captured members, never every later process sharing its executable name.
 Efficiency mode applies Idle priority plus execution EcoQoS; disabling restores
 the original priority unless another program changed it in the meantime.
 Right-click a Processes/Details row for End task, Efficiency mode, Open file
-location or Properties. Destructive actions ask for confirmation in the app.
+location or Properties. End task asks for confirmation by default. The optional
+Skip End task confirmation setting also applies to the toolbar command.
 Per-process disk activity uses Windows process-accounted disk counters, with
 two PID + creation-time snapshots and the measured interval. This fixes missed
 copy activity through storage filter/cache drivers. These bytes are Windows'
@@ -165,8 +166,9 @@ video encode/decode load and this version's visible resize remain manual checks.
 
 Current boundaries
 This is still a development milestone, not a complete Task Manager replacement.
-Run new task and service/startup controls remain unconnected. The UI explains
-that when such a command is invoked.
+Run new task opens the Windows Run dialog through Explorer. Service commands
+use the permissions and state of the chosen service. Startup controls apply to
+the listed Run registry entries and preserve the original launch command.
 Historical App usage, metered-network/tile history, BIOS boot time, and startup
 impact are not collected. Startup folders and packaged startup entries are not
 part of the current basic Run inventory.

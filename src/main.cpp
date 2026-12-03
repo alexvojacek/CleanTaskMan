@@ -5,6 +5,9 @@
 #include <dwrite.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <exdisp.h>
+#include <shlobj.h>
+#include <shldisp.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -60,6 +63,56 @@ struct Hit {
     Box box;
     std::wstring tip;
 };
+HRESULT openWindowsRunDialog() {
+    // Use Explorer's Run dialog so an elevated monitor does not elevate ordinary launches.
+    Com<IShellWindows> windows;
+    HRESULT result =
+        CoCreateInstance(__uuidof(ShellWindows), nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(windows.put()));
+    if (FAILED(result))
+        return result;
+    VARIANT desktop{}, unused{};
+    desktop.vt = VT_I4;
+    desktop.lVal = CSIDL_DESKTOP;
+    long hwnd = 0;
+    Com<IDispatch> desktopWindow;
+    result =
+        windows->FindWindowSW(&desktop, &unused, SWC_DESKTOP, &hwnd, SWFO_NEEDDISPATCH, desktopWindow.put());
+    if (!desktopWindow)
+        return FAILED(result) ? result : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    Com<IServiceProvider> provider;
+    result = desktopWindow->QueryInterface(IID_PPV_ARGS(provider.put()));
+    if (FAILED(result))
+        return result;
+    Com<IShellBrowser> browser;
+    // SDK SID_STopLevelBrowser, used by Explorer's desktop automation service.
+    static constexpr GUID topLevelBrowser{
+        0x4c96be40, 0x915c, 0x11cf, {0x99, 0xd3, 0x00, 0xaa, 0x00, 0x4a, 0xe8, 0x37}};
+    result = provider->QueryService(topLevelBrowser, IID_PPV_ARGS(browser.put()));
+    if (FAILED(result))
+        return result;
+    Com<IShellView> view;
+    result = browser->QueryActiveShellView(view.put());
+    if (FAILED(result))
+        return result;
+    Com<IDispatch> background;
+    result = view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(background.put()));
+    if (FAILED(result))
+        return result;
+    Com<IShellFolderViewDual> folder;
+    result = background->QueryInterface(IID_PPV_ARGS(folder.put()));
+    if (FAILED(result))
+        return result;
+    Com<IDispatch> application;
+    result = folder->get_Application(application.put());
+    if (FAILED(result))
+        return result;
+    Com<IShellDispatch> shell;
+    result = application->QueryInterface(IID_PPV_ARGS(shell.put()));
+    if (FAILED(result))
+        return result;
+    CoAllowSetForegroundWindow(shell.p, nullptr);
+    return shell->FileRun();
+}
 HICON nativeAppIcon() {
     BITMAPV5HEADER header{};
     header.bV5Size = sizeof(header);
@@ -272,7 +325,7 @@ class App {
     settings::Values persistedPreferences;
     settings::Writer settingsWriter;
     int defaultTab = 0, cpuGraphMode = 0;
-    bool runAdmin = true;
+    bool runAdmin = true, skipEndTaskConfirmation = false;
     bool adminActive = false;
     unsigned updateInterval = 1000;
     bool closeToTray = false, trayHidden = false, trayPresent = false, forceExit = false;
@@ -297,13 +350,13 @@ class App {
     std::array<bool, 8> pageAscending{{true, true, true, true, true, true, true, true}};
     actions::Processes processActions;
     std::thread actionThread;
-    std::atomic<bool> actionBusy{false};
+    bool actionBusy = false, refreshAfterAction = false;
     std::mutex actionMutex;
     std::wstring actionError;
     std::shared_ptr<std::atomic<bool>> notificationPending = std::make_shared<std::atomic<bool>>(false);
     std::atomic<bool> closing{false};
     unsigned sensorDelay = 0, exitAfter = 0;
-    std::wstring diagnosticsFile, deviceKey = L"cpu";
+    std::wstring diagnosticsFile, deviceKey = L"cpu", savedDeviceName, savedDeviceType;
     float deviceScroll = 0;
     bool collectorsStarted = false;
     uint64_t drawCount = 0;
@@ -456,6 +509,8 @@ class App {
         navExpanded = settings::integer(preferences, "Appearance.NavigationExpanded", 0, 0, 1) != 0;
         defaultTab = settings::integer(preferences, "Startup.DefaultTab", 0, -1, 7);
         runAdmin = settings::integer(preferences, "Startup.RunAsAdministrator", 1, 0, 1) != 0;
+        skipEndTaskConfirmation =
+            settings::integer(preferences, "Processes.SkipEndTaskConfirmation", 0, 0, 1) != 0;
         updateInterval = settings::integer(preferences, "Monitoring.UpdateIntervalMs", 1000, 500, 1500);
         if (updateInterval != 500 && updateInterval != 1000 && updateInterval != 1500)
             updateInterval = 1000;
@@ -466,6 +521,9 @@ class App {
         lastContentPage = settings::integer(preferences, "Startup.LastTab", page == 7 ? 0 : page, 0, 6);
         cpuGraphMode = settings::integer(preferences, "Performance.CpuGraph", 0, 0, 1);
         deviceKey = settings::wide(settings::get(preferences, "Performance.SelectedDevice", "cpu"));
+        savedDeviceName = settings::wide(settings::get(preferences, "Performance.SelectedDeviceName"));
+        savedDeviceType = settings::wide(settings::get(preferences, "Performance.SelectedDeviceType"));
+        restorePerformanceSelection();
         savedMaximized = settings::integer(preferences, "Window.Maximized", 0, 0, 1) != 0;
         for (int i = 0; i < 3; i++)
             collapsed[i] =
@@ -500,6 +558,7 @@ class App {
         preferences["Startup.DefaultTab"] = std::to_string(defaultTab);
         preferences["Startup.LastTab"] = std::to_string(lastContentPage);
         preferences["Startup.RunAsAdministrator"] = runAdmin ? "1" : "0";
+        preferences["Processes.SkipEndTaskConfirmation"] = skipEndTaskConfirmation ? "1" : "0";
         preferences["Monitoring.UpdateIntervalMs"] = std::to_string(updateInterval);
         preferences["Window.CloseToTray"] = closeToTray ? "1" : "0";
         preferences.erase("Window.AutoSavePlacement");
@@ -509,6 +568,14 @@ class App {
             preferences["Integration.OwnedDebugger"] = settings::utf8(ownedDebugger);
         preferences["Performance.CpuGraph"] = std::to_string(cpuGraphMode);
         preferences["Performance.SelectedDevice"] = settings::utf8(deviceKey);
+        if (!savedDeviceName.empty())
+            preferences["Performance.SelectedDeviceName"] = settings::utf8(savedDeviceName);
+        else
+            preferences.erase("Performance.SelectedDeviceName");
+        if (!savedDeviceType.empty())
+            preferences["Performance.SelectedDeviceType"] = settings::utf8(savedDeviceType);
+        else
+            preferences.erase("Performance.SelectedDeviceType");
         // Geometry is captured independently for exit/handoff, never by a
         // general preferences save. Preserve old INI bounds as a fallback.
         for (int i = 0; i < 3; i++)
@@ -966,13 +1033,7 @@ class App {
         processes = core->processes;
         rebuildProcessRows();
         restoreSelection(keep);
-        auto list = performanceDevices();
-        device = 0;
-        for (size_t i = 0; i < list.size(); i++)
-            if (list[i].key == deviceKey) {
-                device = static_cast<int>(i);
-                break;
-            }
+        restorePerformanceSelection(firstDevices);
         tooltip.clear();
         invalidate();
         // Publish the new hit rectangles before processing queued input.
@@ -1338,18 +1399,30 @@ class App {
         fill({nw, 65, width - nw, height - 65}, palette.surface);
         text(navigation::pages[page], {nw + 16, 48, 190, 52}, ui::pageFont, 0, 600);
         if (page != 7) {
-            button(300, {width - 392, 48, 124, 52}, L"\xE8A7", L"Run new task");
+            const float runLeft = width - 140;
+            button(300, {runLeft, 48, 124, 52}, L"\xE8A7", L"Run new task");
             if (page == 0) {
-                line(width - 267, 66, width - 267, 82, palette.border);
-                button(301, {width - 259, 48, 95, 52}, L"\xE711", L"End task", selected >= 0);
-                button(302, {width - 159, 48, 119, 52}, L"\xE945", L"Efficiency mode", selected >= 0);
-            } else if (page == 3)
-                button(301, {width - 155, 48, 110, 52}, L"\xE8D8", L"Disable", selected >= 0);
-            else if (page == 6)
-                button(301, {width - 155, 48, 110, 52}, L"\xE768", L"Start", selected >= 0);
-            else if (page == 5)
-                button(301, {width - 155, 48, 110, 52}, L"\xE711", L"End task", selected >= 0);
-            button(303, {width - 40, 48, 36, 52}, L"", L"\x2026");
+                line(runLeft - 7, 66, runLeft - 7, 82, palette.border);
+                button(301, {runLeft - 234, 48, 95, 52}, L"\xE711", L"End task",
+                       selected >= 0 && !actionBusy);
+                button(302, {runLeft - 132, 48, 119, 52}, L"\xE945", L"Efficiency mode",
+                       selected >= 0 && !actionBusy);
+            } else if (page == 3) {
+                auto item = selectedStartup();
+                const bool enable = item && item->state == telemetry::StartupState::Disabled;
+                button(301, {runLeft - 119, 48, 110, 52}, enable ? L"\xE73E" : L"\xE8D8",
+                       enable ? L"Enable" : L"Disable", item && canChangeStartup(*item));
+            } else if (page == 6) {
+                auto service = selectedService();
+                const bool stop = service && service->state != SERVICE_STOPPED;
+                const bool available =
+                    service && (stop ? (service->acceptedControls & SERVICE_ACCEPT_STOP) != 0
+                                     : service->state == SERVICE_STOPPED);
+                button(301, {runLeft - 119, 48, 110, 52}, stop ? L"\xE71A" : L"\xE768",
+                       stop ? L"Stop" : L"Start", available && !actionBusy);
+            } else if (page == 5)
+                button(301, {runLeft - 119, 48, 110, 52}, L"\xE711", L"End task",
+                       selected >= 0 && !actionBusy);
         }
         line(nw, 99.5f, width, 99.5f, palette.border);
     }
@@ -1795,10 +1868,61 @@ class App {
                                   : telemetry::Kind::Gpu;
                 p.description = L"";
                 p.color = i == 0 ? 0x87C879 : i == 1 ? 0xD9AB75 : 0x97A8F4;
+                const bool saved = i == 0 ? deviceKey.starts_with(L"disk:")
+                                   : i == 1
+                                       ? deviceKey.starts_with(L"net:")
+                                       : deviceKey.starts_with(L"gpu:") || deviceKey.starts_with(L"gpu-pci:");
+                if (saved) {
+                    p.key = deviceKey;
+                    if (!savedDeviceName.empty())
+                        p.name = savedDeviceName;
+                    if (!savedDeviceType.empty())
+                        p.type = savedDeviceType;
+                    else if (i == 0)
+                        p.name += L" " + deviceKey.substr(5);
+                }
                 out.push_back(p);
             }
         }
         return out;
+    }
+    void scrollToPerformanceSelection() {
+        const float top = device * performanceRowHeight;
+        const float visible = std::max(performanceRowHeight, height - 108);
+        deviceScroll = std::clamp(deviceScroll, std::max(0.0f, top + performanceRowHeight - visible), top);
+    }
+    void restorePerformanceSelection(bool inventoryArrived = false) {
+        const auto list = performanceDevices();
+        const auto match =
+            std::find_if(list.begin(), list.end(), [&](const auto& item) { return item.key == deviceKey; });
+        int index = match == list.end() ? 0 : static_cast<int>(match - list.begin());
+        if (match == list.end() && devices->ready && deviceKey.starts_with(L"pending:")) {
+            const auto kind = deviceKey == L"pending:disk"      ? telemetry::Kind::Disk
+                              : deviceKey == L"pending:network" ? telemetry::Kind::Network
+                                                                : telemetry::Kind::Gpu;
+            const auto real = std::find_if(list.begin() + 2, list.end(),
+                                           [&](const auto& item) { return item.kind == kind; });
+            if (real != list.end()) {
+                index = static_cast<int>(real - list.begin());
+                deviceKey = real->key;
+                savedDeviceName = real->name;
+                savedDeviceType = real->type;
+            }
+        }
+        const bool changed = index != device;
+        device = index;
+        if (changed || inventoryArrived)
+            scrollToPerformanceSelection();
+    }
+    void selectPerformanceDevice(int index, const telemetry::Device& item) {
+        device = index;
+        deviceKey = item.key;
+        savedDeviceName = index >= 2 ? item.name : L"";
+        savedDeviceType = index >= 2 ? item.type : L"";
+        scroll = 0;
+        scrollToPerformanceSelection();
+        persistPreferences();
+        invalidate();
     }
     void drawPerformance() {
         auto list = performanceDevices();
@@ -2200,7 +2324,7 @@ class App {
     }
     void drawSettings() {
         float x = navWidth() + 30, w = width - x - 30;
-        const float fullHeight = 1387;
+        const float fullHeight = 1510;
         scroll = std::clamp(scroll, 0.0f, std::max(0.0f, fullHeight - height));
         target->PushAxisAlignedClip(D2D1::RectF(navWidth(), 100, width, height), D2D1_ANTIALIAS_MODE_ALIASED);
         target->SetTransform(D2D1::Matrix3x2F::Translation(0, -scroll));
@@ -2286,17 +2410,26 @@ class App {
         text(L"Reset settings", {x + 62, 1034, w - 280, 28}, 14, 0, 600);
         text(L"Restore all settings to their defaults", {x + 62, 1062, w - 280, 25}, 12, palette.muted);
         button(650, {x + w - 184, 1044, 164, 42}, L"", L"Reset to defaults");
-        text(L"Configuration", {x, 1131, w, 34}, 20, 0, 600);
-        text(L"CleanTaskMan.ini beside this executable", {x, 1170, w - 180, 28}, 13);
-        button(622, {x + w - 173, 1162, 170, 44}, L"", L"Open configuration file");
+        fill({x, 1125, w, 85}, palette.window, 1, 5);
+        glyph(L"\xE711", {x + 16, 1143, 30, 30}, 20);
+        text(L"Skip End task confirmation", {x + 62, 1135, w - 155, 28}, 14, 0, 600);
+        text(L"End task closes the selected process immediately. Unsaved work may be lost.",
+             {x + 62, 1163, w - 90, 25}, 12, palette.muted);
+        toggle(645, {x + w - 62, 1145, 42, 22}, skipEndTaskConfirmation, L"Skip End task confirmation");
+        text(L"Configuration", {x, 1232, w, 34}, 20, 0, 600);
+        text(L"CleanTaskMan.ini beside this executable", {x, 1271, w - 180, 28}, 13);
+        button(622, {x + w - 173, 1263, 170, 44}, L"", L"Open configuration file");
         if (settingsWriter.error())
             text(L"The configuration file could not be saved. Check folder write permission.",
-                 {x, 1212, w, 26}, 12, 0xE06C75);
+                 {x, 1313, w, 26}, 12, 0xE06C75);
         else
             text(L"Settings save immediately. Window placement saves on exit only when changed.",
-                 {x, 1212, w, 26}, 12, palette.muted);
-        text(L"Clean Task Manager 0.7.0", {x, 1317, w, 28}, 14);
-        text(L"Native Windows monitoring and process controls", {x, 1348, w, 25}, 12, palette.muted);
+                 {x, 1313, w, 26}, 12, palette.muted);
+        text(L"About", {x, 1366, w, 34}, 20, 0, 600);
+        text(L"Clean Task Manager 0.7.1", {x, 1404, w, 28}, 14);
+        text(L"Native Windows monitoring and process controls", {x, 1433, w, 25}, 12, palette.muted);
+        text(L"Built by Reed and Morgan with direction and testing by Alex.", {x, 1461, w, 25}, 12,
+             palette.muted);
         hitOffsetY = 0;
         target->SetTransform(D2D1::Matrix3x2F::Identity());
         target->PopAxisAlignedClip();
@@ -2419,16 +2552,26 @@ class App {
         persistPreferences();
         SetFocus(window);
     }
-    void unavailableCommand() {
-        MessageBoxW(window, L"This command is not available yet.", L"Clean Task Manager",
-                    MB_OK | MB_ICONINFORMATION);
-    }
     std::vector<telemetry::Process> selectedProcesses() const {
         if (page == 0 && selected >= 0 && static_cast<size_t>(selected) < processRows.size())
             return processRows[selected].members;
         if (page == 5 && selected >= 0 && static_cast<size_t>(selected) < processes.size())
             return {processes[selected]};
         return {};
+    }
+    const telemetry::Startup* selectedStartup() const {
+        return page == 3 && selected >= 0 && static_cast<size_t>(selected) < devices->startup.size()
+                   ? &devices->startup[selected]
+                   : nullptr;
+    }
+    const telemetry::Service* selectedService() const {
+        return page == 6 && selected >= 0 && static_cast<size_t>(selected) < devices->services.size()
+                   ? &devices->services[selected]
+                   : nullptr;
+    }
+    bool canChangeStartup(const telemetry::Startup& item) const {
+        return !actionBusy && item.state != telemetry::StartupState::Unknown &&
+               (!item.machineWide || adminActive);
     }
     void errorMessage(const std::wstring& detail, DWORD error) {
         wchar_t* message = nullptr;
@@ -2454,7 +2597,7 @@ class App {
                 errorMessage(result.detail, result.error);
             return;
         }
-        if (command == 902) {
+        if (command == 902 && !skipEndTaskConfirmation) {
             std::wstring prompt =
                 L"End " + members.front().name +
                 (members.size() > 1 ? L" (" + std::to_wstring(members.size()) + L" processes)" : L"") +
@@ -2464,11 +2607,8 @@ class App {
                 return;
         }
         bool enable = !std::all_of(members.begin(), members.end(), [](auto& p) { return p.efficient; });
-        if (actionThread.joinable())
-            actionThread.join();
-        actionBusy = true;
         // Capture explicit PID + creation-time pairs before the worker starts.
-        actionThread = std::thread([this, command, members = std::move(members), enable] {
+        queueAction([this, command, members = std::move(members), enable] {
             std::wstring failures;
             unsigned failed = 0;
             for (auto& p : members) {
@@ -2485,15 +2625,56 @@ class App {
             }
             if (failed > 8)
                 failures += L"And " + std::to_wstring(failed - 8) + L" further processes.\n";
+            return failures;
+        });
+    }
+    template <class Work> void queueAction(Work work, bool refresh = false) {
+        if (actionBusy || closing)
+            return;
+        if (actionThread.joinable())
+            actionThread.join();
+        actionBusy = true;
+        refreshAfterAction = refresh;
+        actionThread = std::thread([this, work = std::move(work)] {
+            auto result = work();
             {
                 std::lock_guard lock(actionMutex);
-                actionError = std::move(failures);
+                actionError = std::move(result);
             }
-            actionBusy = false;
             if (!closing)
                 PostMessageW(window, WM_APP + 3, 0, 0);
         });
         invalidate();
+    }
+    void startupCommand(const telemetry::Startup& item, bool enable) {
+        if (!canChangeStartup(item))
+            return;
+        queueAction(
+            [item, enable] {
+                DWORD error = telemetry::changeStartupApproval(item, enable);
+                return error ? L"Could not " + std::wstring(enable ? L"enable " : L"disable ") + item.name +
+                                   L". Windows error " + std::to_wstring(error) + L"."
+                             : L"";
+            },
+            true);
+    }
+    void serviceCommand(const telemetry::Service& item, bool start) {
+        queueAction(
+            [name = item.name, start] {
+                DWORD error = integration::changeServiceState(name, start);
+                if (!error)
+                    return std::wstring{};
+                std::wstring result =
+                    L"Could not " + std::wstring(start ? L"start " : L"stop ") + name + L".";
+                if (error == ERROR_DEPENDENT_SERVICES_RUNNING)
+                    return result + L" Other running services depend on it.";
+                if (error == ERROR_SERVICE_DISABLED)
+                    return result + L" The service is disabled.";
+                if (error == ERROR_ACCESS_DENIED)
+                    return result + L" Windows denied access to this service.";
+                return result + L" Windows error " + std::to_wstring(error) + L".";
+            },
+            true);
     }
     void cpuMenu(float x, float y) {
         HMENU menu = CreatePopupMenu(), graphs = CreatePopupMenu();
@@ -2510,12 +2691,32 @@ class App {
             invalidate();
         }
     }
-    void showMenu(float x, float y, bool row) {
+    void showRowMenu(float x, float y) {
         // The native menu pumps messages. Freeze its target before entering it.
-        auto members = row ? selectedProcesses() : std::vector<telemetry::Process>{};
-        auto name = members.empty() ? L"" : members.front().name;
+        auto members = selectedProcesses();
+        std::optional<telemetry::Startup> startup;
+        std::optional<telemetry::Service> service;
+        if (const auto* item = selectedStartup())
+            startup = *item;
+        if (const auto* item = selectedService())
+            service = *item;
+        if (!startup && !service && members.empty())
+            return;
+        const auto name = startup ? startup->name : members.empty() ? L"" : members.front().name;
         HMENU menu = CreatePopupMenu();
-        if (row) {
+        if (!menu)
+            return;
+        if (startup) {
+            const bool enable = startup->state == telemetry::StartupState::Disabled;
+            AppendMenuW(menu, MF_STRING | (canChangeStartup(*startup) ? 0 : MF_GRAYED), enable ? 910 : 911,
+                        enable ? L"Enable" : L"Disable");
+            AppendMenuW(menu, MF_STRING, 901, L"Copy name");
+        } else if (service) {
+            const auto allowed =
+                actionBusy ? integration::ServiceCommands{} : integration::serviceCommands(service->name);
+            AppendMenuW(menu, MF_STRING | (allowed.start ? 0 : MF_GRAYED), 912, L"Start");
+            AppendMenuW(menu, MF_STRING | (allowed.stop ? 0 : MF_GRAYED), 913, L"Stop");
+        } else {
             AppendMenuW(menu, MF_STRING, 901, L"Copy name");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             bool identified = !members.empty() && std::all_of(members.begin(), members.end(), [](auto& p) {
@@ -2533,29 +2734,15 @@ class App {
                         L"Open file location");
             AppendMenuW(menu, MF_STRING | (members.empty() || !members.front().born ? MF_GRAYED : 0), 904,
                         L"Properties");
-        } else {
-            AppendMenuW(menu, MF_STRING | (navExpanded ? MF_CHECKED : 0), 905, L"Expand navigation");
-            AppendMenuW(menu, MF_STRING, 906, L"Settings");
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, 907, L"About Clean Task Manager");
         }
         POINT pt{static_cast<LONG>(x * scale), static_cast<LONG>(y * scale)};
         ClientToScreen(window, &pt);
         int command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, window, nullptr);
         DestroyMenu(menu);
-        if (command == 905) {
-            navExpanded = !navExpanded;
-            hscroll = 0;
-            layout();
-            persistPreferences();
-        }
-        if (command == 906)
-            changePage(7);
-        if (command == 907)
-            MessageBoxW(window,
-                        L"Clean Task Manager 0.7.0\nNative Windows monitoring and process controls.\n\nBuilt "
-                        L"by Reed and Morgan with direction and testing by Alex.",
-                        L"About Clean Task Manager", MB_OK);
+        if (startup && (command == 910 || command == 911))
+            startupCommand(*startup, command == 910);
+        if (service && (command == 912 || command == 913))
+            serviceCommand(*service, command == 912);
         if (command == 902 || command == 903 || command == 904 || command == 908)
             processCommand(command, std::move(members));
         if (command == 901 && !name.empty()) {
@@ -2598,19 +2785,22 @@ class App {
         else if (id >= 200 && id < 300) {
             auto list = performanceDevices();
             if (static_cast<size_t>(id - 200) < list.size()) {
-                device = id - 200;
-                deviceKey = list[device].key;
                 focusArea = 3;
-                persistPreferences();
-                invalidate();
+                selectPerformanceDevice(id - 200, list[id - 200]);
             }
-        } else if (id == 303) {
-            showMenu(width - 20, 96, false);
+        } else if (id == 300) {
+            const HRESULT status = openWindowsRunDialog();
+            if (FAILED(status))
+                errorMessage(L"Windows Explorer could not open the Run dialog.", HRESULT_CODE(status));
         } else if ((id == 301 || id == 302) && (page == 0 || page == 5))
             processCommand(id == 301 ? 902 : 908, selectedProcesses());
-        else if (id >= 300 && id < 306)
-            unavailableCommand();
-        else if (id >= 400 && id < 403) {
+        else if (id == 301 && page == 3) {
+            if (const auto* item = selectedStartup())
+                startupCommand(*item, item->state == telemetry::StartupState::Disabled);
+        } else if (id == 301 && page == 6) {
+            if (const auto* item = selectedService())
+                serviceCommand(*item, item->state == SERVICE_STOPPED);
+        } else if (id >= 400 && id < 403) {
             collapsed[id - 400] = !collapsed[id - 400];
             scroll = 0;
             persistPreferences();
@@ -2672,6 +2862,10 @@ class App {
             }
         } else if (id == 640) {
             closeToTray = !closeToTray;
+            persistPreferences();
+            invalidate();
+        } else if (id == 645) {
+            skipEndTaskConfirmation = !skipEndTaskConfirmation;
             persistPreferences();
             invalidate();
         } else if (id == 650)
@@ -2796,15 +2990,9 @@ class App {
         } else if (focusArea == 3) {
             if (key == VK_UP || key == VK_DOWN) {
                 auto list = performanceDevices();
-                device = std::clamp(device + (key == VK_UP ? -1 : 1), 0, static_cast<int>(list.size()) - 1);
-                deviceKey = list[device].key;
-                float y = 108 + device * performanceRowHeight;
-                if (y - deviceScroll < 108)
-                    deviceScroll = y - 108;
-                else if (y + performanceRowHeight - deviceScroll > height)
-                    deviceScroll = y + performanceRowHeight - height;
-                persistPreferences();
-                invalidate();
+                const int next =
+                    std::clamp(device + (key == VK_UP ? -1 : 1), 0, static_cast<int>(list.size()) - 1);
+                selectPerformanceDevice(next, list[next]);
             }
             if (key == VK_LEFT) {
                 focusArea = 1;
@@ -2845,7 +3033,7 @@ class App {
                 }
             }
             if (key == VK_APPS) {
-                showMenu(navWidth() + 100, 190, true);
+                showRowMenu(navWidth() + 100, 190);
             }
         }
     }
@@ -3088,8 +3276,13 @@ class App {
                 std::lock_guard lock(a.actionMutex);
                 message = std::move(a.actionError);
             }
+            a.actionBusy = false;
+            if (a.refreshAfterAction) {
+                a.refreshAfterAction = false;
+                a.collector->refreshTaskLists();
+            }
             if (!message.empty() && !a.closing)
-                MessageBoxW(hwnd, message.c_str(), L"Process action results", MB_OK | MB_ICONWARNING);
+                MessageBoxW(hwnd, message.c_str(), L"Task Manager action", MB_OK | MB_ICONWARNING);
             a.invalidate();
             return 0;
         }
@@ -3241,7 +3434,7 @@ class App {
         case WM_CONTEXTMENU: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (pt.x == -1) {
-                a.showMenu(a.navWidth() + 100, 190, true);
+                a.showRowMenu(a.navWidth() + 100, 190);
                 return 0;
             } else
                 ScreenToClient(hwnd, &pt);
@@ -3249,9 +3442,9 @@ class App {
             if (id >= 10000 && id < 20000) {
                 a.selected = id - 10000;
                 a.invalidate();
-                a.showMenu(pt.x / a.scale, pt.y / a.scale, true);
-            } else if (a.page == 1 && a.deviceKey == L"cpu" && pt.x / a.scale > a.navWidth() + 230 &&
-                       pt.y / a.scale >= 145)
+                a.showRowMenu(pt.x / a.scale, pt.y / a.scale);
+            } else if (a.page == 1 && a.device == 0 &&
+                       pt.x / a.scale > a.navWidth() + a.performanceRailWidth() + 30 && pt.y / a.scale >= 145)
                 a.cpuMenu(pt.x / a.scale, pt.y / a.scale);
             return 0;
         }

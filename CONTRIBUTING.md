@@ -9,4 +9,4 @@ The project aims to preserve the familiarity and simplicity of Windows 11 Task M
 
 Keep the first visible paint independent of hardware discovery. Preserve opaque native search editing, stable resize alignment, fixed GPU reading order, and placement-only exit writes. The fixture runner uses the workspace-local Zig toolchain under `.tools`. See `README.txt` for commands and what they verify. Format C++ using the included `.clang-format` configuration.
 
-The next functional task is connecting Services Start and Stop. Run new task and startup item controls are also pending. If reporting a bug, include the Windows build, CleanTaskMan version, display scaling, the affected hardware when relevant, and the steps to reproduce it.
+If reporting a bug, include the Windows build, CleanTaskMan version, display scaling, the affected hardware when relevant, and the steps to reproduce it. Test startup approval changes against an isolated registry key. Only use a disposable service fixture for service state changes.

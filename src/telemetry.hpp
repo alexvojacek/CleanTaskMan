@@ -98,14 +98,24 @@ struct Device {
 struct Service {
     std::wstring name, description, status;
     DWORD pid = 0;
+    DWORD state = 0, acceptedControls = 0;
 };
 struct User {
     std::wstring key, name, status;
     DWORD session = 0;
 };
+enum class StartupState { Unknown, Enabled, Disabled };
 struct Startup {
     std::wstring key, name, command, status;
+    bool machineWide = false, view32 = false;
+    DWORD valueType = REG_NONE;
+    StartupState state = StartupState::Unknown;
 };
+// Use the same registry view and approval record when reading or changing a Run entry.
+StartupState startupApproval(HKEY root, const wchar_t* approvalPath, const std::wstring& name);
+DWORD changeStartupApproval(HKEY root, const wchar_t* runPath, const wchar_t* approvalPath,
+                            const Startup& entry, bool enabled);
+DWORD changeStartupApproval(const Startup& entry, bool enabled);
 struct MemoryModule {
     std::wstring locator, bank, type, formFactor;
     uint64_t capacity = 0;
@@ -166,6 +176,7 @@ class Collector {
     Collector& operator=(const Collector&) = delete;
     void start(Notify notify, unsigned delayMs = 0);
     void setUpdateInterval(unsigned milliseconds);
+    void refreshTaskLists();
     void requestStop();
     void join();
     std::shared_ptr<const CoreSnapshot> core() const;

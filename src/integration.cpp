@@ -7,6 +7,22 @@
 #include <cstring>
 namespace integration {
 namespace {
+struct ServiceHandle {
+    SC_HANDLE value;
+    ~ServiceHandle() {
+        if (value)
+            CloseServiceHandle(value);
+    }
+};
+bool readServiceStatus(SC_HANDLE service, SERVICE_STATUS_PROCESS& status) {
+    DWORD bytes = 0;
+    return QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&status),
+                                sizeof(status), &bytes) != FALSE;
+}
+bool canStop(const SERVICE_STATUS_PROCESS& status) {
+    return (status.dwCurrentState == SERVICE_RUNNING || status.dwCurrentState == SERVICE_PAUSED) &&
+           (status.dwControlsAccepted & SERVICE_ACCEPT_STOP) != 0;
+}
 struct HandoffData {
     DWORD magic = 0x43544d48, version = 1, length = 0;
     char bytes[262144];
@@ -146,6 +162,57 @@ bool restoreExisting(const std::wstring& className, UINT message, unsigned attem
             Sleep(20);
     }
     return false;
+}
+ServiceCommands serviceCommands(const std::wstring& name) {
+    ServiceHandle manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (!manager.value)
+        return {};
+    ServiceHandle service{OpenServiceW(manager.value, name.c_str(), SERVICE_QUERY_STATUS)};
+    SERVICE_STATUS_PROCESS status{};
+    if (!service.value || !readServiceStatus(service.value, status))
+        return {};
+    if (canStop(status)) {
+        ServiceHandle stop{OpenServiceW(manager.value, name.c_str(), SERVICE_STOP)};
+        return {false, stop.value != nullptr};
+    }
+    if (status.dwCurrentState != SERVICE_STOPPED)
+        return {};
+    ServiceHandle start{OpenServiceW(manager.value, name.c_str(), SERVICE_START | SERVICE_QUERY_CONFIG)};
+    if (!start.value)
+        return {};
+    DWORD bytes = 0;
+    QueryServiceConfigW(start.value, nullptr, 0, &bytes);
+    if (!bytes || bytes > 8192)
+        return {};
+    std::vector<BYTE> buffer(bytes);
+    auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
+    return {QueryServiceConfigW(start.value, config, bytes, &bytes) &&
+                config->dwStartType != SERVICE_DISABLED,
+            false};
+}
+DWORD changeServiceState(const std::wstring& name, bool start) {
+    ServiceHandle manager{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
+    if (!manager.value)
+        return GetLastError();
+    ServiceHandle service{OpenServiceW(manager.value, name.c_str(),
+                                       (start ? SERVICE_START : SERVICE_STOP) | SERVICE_QUERY_STATUS)};
+    if (!service.value)
+        return GetLastError();
+    SERVICE_STATUS_PROCESS status{};
+    if (!readServiceStatus(service.value, status))
+        return GetLastError();
+    if (start) {
+        if (status.dwCurrentState != SERVICE_STOPPED)
+            return status.dwCurrentState == SERVICE_RUNNING ? ERROR_SUCCESS
+                                                            : ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+        return StartServiceW(service.value, 0, nullptr) ? ERROR_SUCCESS : GetLastError();
+    }
+    if (status.dwCurrentState == SERVICE_STOPPED)
+        return ERROR_SUCCESS;
+    if (!canStop(status))
+        return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+    SERVICE_STATUS reported{};
+    return ControlService(service.value, SERVICE_CONTROL_STOP, &reported) ? ERROR_SUCCESS : GetLastError();
 }
 TaskManager::TaskManager(std::wstring exe, HKEY root, std::wstring path)
     : executable(std::move(exe)), key(std::move(path)), hive(root) {}

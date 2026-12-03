@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cwctype>
 #include <map>
+#include <string_view>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -677,7 +678,39 @@ StorageInventory storageInventory(const std::atomic<bool>& stopping) {
     }
     return out;
 }
-void inventoryExtras(DeviceSnapshot& s) {
+constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const wchar_t* approvalKey(bool view32) {
+    return view32 ? L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32"
+                  : L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+}
+struct RegistryKey {
+    HKEY value = nullptr;
+    ~RegistryKey() {
+        if (value)
+            RegCloseKey(value);
+    }
+};
+using ApprovalRecord = std::array<DWORD, 3>;
+LSTATUS readApproval(HKEY key, const std::wstring& name, ApprovalRecord& approval) {
+    DWORD bytes = sizeof(approval), type = REG_NONE;
+    const auto result =
+        RegQueryValueExW(key, name.c_str(), nullptr, &type, reinterpret_cast<BYTE*>(approval.data()), &bytes);
+    if (result == ERROR_FILE_NOT_FOUND) {
+        approval = {2, 0, 0};
+        return ERROR_SUCCESS;
+    }
+    if (result != ERROR_SUCCESS)
+        return result;
+    // Explorer's binary format isn't a public contract. Change only known records.
+    if (type != REG_BINARY || bytes != sizeof(approval) || approval[0] < 2 || approval[0] > 7)
+        return ERROR_INVALID_DATA;
+    return ERROR_SUCCESS;
+}
+StartupState approvalState(const ApprovalRecord& approval) {
+    return (approval[0] & 1) ? StartupState::Disabled : StartupState::Enabled;
+}
+void inventoryServices(DeviceSnapshot& s) {
+    s.services.clear();
     SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
     if (manager) {
         DWORD bytes = 0, count = 0, resume = 0;
@@ -696,11 +729,15 @@ void inventoryExtras(DeviceSnapshot& s) {
                                       : state == SERVICE_STOPPED ? L"Stopped"
                                       : state == SERVICE_PAUSED  ? L"Paused"
                                                                  : L"Pending",
-                                      v.ServiceStatusProcess.dwProcessId});
+                                      v.ServiceStatusProcess.dwProcessId, state,
+                                      v.ServiceStatusProcess.dwControlsAccepted});
             }
         }
         CloseServiceHandle(manager);
     }
+}
+void inventoryExtras(DeviceSnapshot& s) {
+    inventoryServices(s);
     PWTS_SESSION_INFOW sessions = nullptr;
     DWORD count = 0;
     if (WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &sessions, &count)) {
@@ -718,11 +755,14 @@ void inventoryExtras(DeviceSnapshot& s) {
         }
         WTSFreeMemory(sessions);
     }
+}
+void inventoryStartup(DeviceSnapshot& s) {
+    s.startup.clear();
     for (int hive = 0; hive < 2; hive++)
-        for (int wow = 0; wow < 2; wow++) {
+        for (int wow = 0; wow < (hive ? 2 : 1); wow++) {
             HKEY root = hive ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, key = nullptr;
-            if (RegOpenKeyExW(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
-                              KEY_READ | (wow ? KEY_WOW64_32KEY : KEY_WOW64_64KEY), &key) != ERROR_SUCCESS)
+            if (RegOpenKeyExW(root, runKey, 0, KEY_READ | (wow ? KEY_WOW64_32KEY : KEY_WOW64_64KEY), &key) !=
+                ERROR_SUCCESS)
                 continue;
             for (DWORD i = 0; i < 512; i++) {
                 wchar_t name[1024], command[16384];
@@ -731,30 +771,90 @@ void inventoryExtras(DeviceSnapshot& s) {
                     RegEnumValueW(key, i, name, &n, nullptr, &type, reinterpret_cast<BYTE*>(command), &bytes);
                 if (result == ERROR_NO_MORE_ITEMS)
                     break;
-                if (result != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ))
+                if (result != ERROR_SUCCESS || n == 0 || bytes == 0 || bytes % sizeof(wchar_t) != 0 ||
+                    (type != REG_SZ && type != REG_EXPAND_SZ))
                     continue;
-                command[16383] = 0;
-                std::wstring id = std::to_wstring(hive) + L":" + name;
-                if (std::any_of(s.startup.begin(), s.startup.end(),
-                                [&](const Startup& a) { return a.key == id; }))
-                    continue;
-                BYTE state[64]{};
-                DWORD size = sizeof(state);
-                std::wstring path =
-                    wow ? L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32"
-                        : L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
-                bool known = RegGetValueW(root, path.c_str(), name, RRF_RT_REG_BINARY, nullptr, state,
-                                          &size) == ERROR_SUCCESS;
-                std::wstring status = !known          ? L""
-                                      : state[0] == 2 ? L"Enabled"
-                                      : state[0] == 3 ? L"Disabled"
-                                                      : L"";
-                s.startup.push_back({id, name, command, status});
+                size_t length = bytes / sizeof(wchar_t);
+                if (command[length - 1] == L'\0')
+                    length--;
+                const auto state = startupApproval(root, approvalKey(wow != 0), name);
+                const auto* status = state == StartupState::Enabled    ? L"Enabled"
+                                     : state == StartupState::Disabled ? L"Disabled"
+                                                                       : L"";
+                std::wstring id = std::to_wstring(hive) + L":" + std::to_wstring(wow) + L":" + name;
+                s.startup.push_back(
+                    {id, name, std::wstring(command, length), status, hive != 0, wow != 0, type, state});
             }
             RegCloseKey(key);
         }
 }
 } // namespace
+StartupState startupApproval(HKEY root, const wchar_t* approvalPath, const std::wstring& name) {
+    RegistryKey key;
+    const auto result = RegOpenKeyExW(root, approvalPath, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key.value);
+    if (result == ERROR_FILE_NOT_FOUND)
+        return StartupState::Enabled;
+    ApprovalRecord approval{};
+    if (result != ERROR_SUCCESS || readApproval(key.value, name, approval) != ERROR_SUCCESS)
+        return StartupState::Unknown;
+    return approvalState(approval);
+}
+DWORD changeStartupApproval(HKEY root, const wchar_t* runPath, const wchar_t* approvalPath,
+                            const Startup& entry, bool enabled) {
+    if (entry.name.empty() || entry.command.empty() || entry.state == StartupState::Unknown)
+        return ERROR_INVALID_DATA;
+    RegistryKey run;
+    auto result = RegOpenKeyExW(
+        root, runPath, 0, KEY_QUERY_VALUE | (entry.view32 ? KEY_WOW64_32KEY : KEY_WOW64_64KEY), &run.value);
+    if (result != ERROR_SUCCESS)
+        return result;
+    std::vector<wchar_t> command(entry.command.size() + 1);
+    DWORD bytes = static_cast<DWORD>(command.size() * sizeof(wchar_t)), type = REG_NONE;
+    result = RegQueryValueExW(run.value, entry.name.c_str(), nullptr, &type,
+                              reinterpret_cast<BYTE*>(command.data()), &bytes);
+    if (result != ERROR_SUCCESS)
+        return result;
+    if (bytes % sizeof(wchar_t) != 0)
+        return ERROR_INVALID_DATA;
+    size_t length = bytes / sizeof(wchar_t);
+    if (length && command[length - 1] == L'\0')
+        length--;
+    if (type != entry.valueType || std::wstring_view(command.data(), length) != entry.command)
+        return ERROR_RETRY;
+
+    RegistryKey key;
+    const auto desired = enabled ? StartupState::Enabled : StartupState::Disabled;
+    constexpr REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY;
+    result = RegOpenKeyExW(root, approvalPath, 0, access, &key.value);
+    if (result == ERROR_FILE_NOT_FOUND) {
+        if (entry.state != StartupState::Enabled)
+            return ERROR_RETRY;
+        if (enabled)
+            return ERROR_SUCCESS;
+        result = RegCreateKeyExW(root, approvalPath, 0, nullptr, 0, access, nullptr, &key.value, nullptr);
+    }
+    if (result != ERROR_SUCCESS)
+        return result;
+    ApprovalRecord approval{};
+    result = readApproval(key.value, entry.name, approval);
+    if (result != ERROR_SUCCESS)
+        return result;
+    const auto current = approvalState(approval);
+    if (current == desired)
+        return ERROR_SUCCESS;
+    if (current != entry.state)
+        return ERROR_RETRY;
+    FILETIME time{};
+    if (!enabled)
+        GetSystemTimeAsFileTime(&time);
+    approval = {(approval[0] & ~1u) | (enabled ? 0u : 1u), time.dwLowDateTime, time.dwHighDateTime};
+    return RegSetValueExW(key.value, entry.name.c_str(), 0, REG_BINARY,
+                          reinterpret_cast<const BYTE*>(approval.data()), sizeof(approval));
+}
+DWORD changeStartupApproval(const Startup& entry, bool enabled) {
+    return changeStartupApproval(entry.machineWide ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, runKey,
+                                 approvalKey(entry.view32), entry, enabled);
+}
 MemoryHardware parseMemoryFirmware(const std::vector<unsigned char>& raw) {
     MemoryHardware out;
     if (raw.size() < 8)
@@ -1053,6 +1153,7 @@ void retainGpuHistory(Device& current, const Device& previous) {
 }
 struct Collector::Impl {
     std::atomic<bool> stopping{false};
+    std::atomic<bool> taskListsChanged{false};
     std::atomic<unsigned> interval{1000};
     std::atomic<double> started{0};
     HANDLE stopEvent = nullptr;
@@ -1355,12 +1456,14 @@ struct Collector::Impl {
             s->timestamp = begin;
             s->revision = ++rev;
             bool refreshInventory = begin - lastInventory >= 10;
+            const bool refreshTasks = taskListsChanged.exchange(false);
             if (refreshInventory) {
                 gpus = gpuInventory();
                 if (stopping)
                     break;
                 extra = DeviceSnapshot{};
                 inventoryExtras(extra);
+                inventoryStartup(extra);
                 if (stopping)
                     break;
                 extra.memoryHardware = memoryFirmware();
@@ -1374,6 +1477,13 @@ struct Collector::Impl {
                     break;
                 storage = storageInventory(stopping);
                 lastInventory = begin;
+            } else if (refreshTasks) {
+                inventoryServices(extra);
+                inventoryStartup(extra);
+            } else if (std::any_of(extra.services.begin(), extra.services.end(), [](const Service& svc) {
+                           return svc.state == SERVICE_START_PENDING || svc.state == SERVICE_STOP_PENDING;
+                       })) {
+                inventoryServices(extra);
             }
             s->services = extra.services;
             s->users = extra.users;
@@ -1677,6 +1787,9 @@ void Collector::setUpdateInterval(unsigned ms) {
         ms = 1000;
     impl->interval = ms;
     impl->activityTrace.setUpdateInterval(ms);
+}
+void Collector::refreshTaskLists() {
+    impl->taskListsChanged = true;
 }
 void Collector::join() {
     if (impl->coreThread.joinable())
