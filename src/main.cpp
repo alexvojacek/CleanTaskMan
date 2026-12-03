@@ -1587,7 +1587,7 @@ class App {
         contentWidth = std::max(width - navWidth(), edges.back() + offset - navWidth());
     }
     void graph(Box b, unsigned ink, const std::vector<telemetry::Point>& history, bool mini = false,
-               double maximum = 1.0, float gridSpacing = 0) {
+               double maximum = 1.0, float gridSpacing = 0, bool connectAcrossGaps = false) {
         if (b.w <= 0 || b.h <= 0)
             return;
         fill(b, ink, isDark ? .035f : .025f);
@@ -1623,7 +1623,7 @@ class App {
                     for (size_t i = 1; i < points.size(); i++)
                         line(points[i - 1].x, points[i - 1].y, points[i].x, points[i].y, ink,
                              mini ? 1 : 1.2f);
-                } else {
+                } else if (!connectAcrossGaps) {
                     brush->SetColor(color(ink));
                     target->FillEllipse(D2D1::Ellipse(points[0], 1, 1), brush.p);
                 }
@@ -1631,7 +1631,8 @@ class App {
             };
             for (auto& p : history) {
                 if (!std::isfinite(p.value)) {
-                    segment();
+                    if (!connectAcrossGaps)
+                        segment();
                     continue;
                 }
                 points.push_back(D2D1::Point2F(
@@ -2064,7 +2065,7 @@ class App {
                         data = &logical;
                         break;
                     }
-                graph(b, ink, data ? data->history : empty, false);
+                graph(b, ink, data ? data->history : empty, false, 1.0, 0, /*connectAcrossGaps=*/true);
                 if (data && data->parkingKnown && data->parked && b.w >= 40 && b.h >= 18) {
                     Box badge{b.x + b.w - 36, b.y + b.h - 15, 33, 12};
                     fill(badge, palette.surface, .9f, 2);
@@ -2426,7 +2427,7 @@ class App {
             text(L"Settings save immediately. Window placement saves on exit only when changed.",
                  {x, 1313, w, 26}, 12, palette.muted);
         text(L"About", {x, 1366, w, 34}, 20, 0, 600);
-        text(L"Clean Task Manager 0.7.1", {x, 1404, w, 28}, 14);
+        text(L"Clean Task Manager 0.7.2", {x, 1404, w, 28}, 14);
         text(L"Native Windows monitoring and process controls", {x, 1433, w, 25}, 12, palette.muted);
         text(L"Built by Reed and Morgan with direction and testing by Alex.", {x, 1461, w, 25}, 12,
              palette.muted);

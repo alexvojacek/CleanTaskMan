@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.2
+
+- Connects valid readings across missing samples in logical CPU graphs so spikes and traces stay connected.
+
 ## 0.7.1
 
 - Restores the saved Performance view on the first draw while Windows discovers the devices.

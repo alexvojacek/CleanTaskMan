@@ -1,4 +1,4 @@
-Clean Task Manager 0.7.1
+Clean Task Manager 0.7.2
 Windows 11 x64. Run CleanTaskMan.exe from the portable ZIP or use the optional
 per-user installer. No added driver, .NET runtime, or background service is
 required. Upgrades and uninstall preserve the app's configuration files.
@@ -18,7 +18,7 @@ CPU rates use one real 100 ms startup interval. PDH rate counters are primed
 before inventory discovery. Normal refreshes then follow the configured speed.
 The first short measurement is naturally less averaged than later readings.
 Individual Windows counters can remain blank until their source reports valid
-data; no fabricated values or smoothing are used to conceal that interval.
+data. Logical CPU graphs connect valid readings across missing samples.
 
 Live measurements
 - Processes and Details: native executable names, process IDs, creation-time
