@@ -1,4 +1,4 @@
-# CleanTaskMan
+# Clean Task Manager — A Lightweight Windows 11 Task Manager Alternative
 
 **The quick feel of Windows 10 Task Manager, with the look and features we like in Windows 11.**
 
